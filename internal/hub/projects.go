@@ -232,14 +232,28 @@ func (c *Client) ProjectFlag(ctx context.Context, raw string) (int64, error) {
 // BlobHost — хранилище файлов проектов (Vercel Blob): оригиналы фото и «Фото базы» программа качает оттуда сама.
 const BlobHost = ".blob.vercel-storage.com"
 
+// fileLink — ссылка на файл проекта, которую можно открыть: https без порта на *.blob.vercel-storage.com или на сайте
+// проекта на домене хаба (sarpo.little7o7.com при хабе little7o7.com: с 2026-11-22 проекты на своём сервере и отдают
+// файлы подписанной ссылкой /f/… со своего адреса); http — только 127.0.0.1 для проверок.
+func (c *Client) fileLink(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Fragment != "" {
+		return nil, false
+	}
+	host := strings.ToLower(u.Hostname())
+	hub, _ := url.Parse(c.Base)
+	own := hub != nil && hub.Hostname() != "" && strings.HasSuffix(host, "."+strings.ToLower(hub.Hostname()))
+	ok := (u.Scheme == "https" && u.Port() == "" && (strings.HasSuffix(host, BlobHost) || own)) ||
+		(u.Scheme == "http" && strings.HasPrefix(u.Host, "127.0.0.1:"))
+	return u, ok
+}
+
 // BlobFile — файл из хранилища проекта по подписанной ссылке (её дал проект через хаб: на 2 часа, только этот файл,
 // только чтение) в w. Ссылка ведёт мимо хаба, поэтому ключ компьютера туда не уходит: запрос без Authorization, только
-// https на *.blob.vercel-storage.com (http — 127.0.0.1 для проверок), без переадресаций. Больше max — ошибка.
+// адреса из fileLink, без переадресаций. Больше max — ошибка.
 func (c *Client) BlobFile(ctx context.Context, raw string, w io.Writer, max int64) (Saved, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.User != nil || u.Fragment != "" ||
-		!((u.Scheme == "https" && u.Port() == "" && strings.HasSuffix(strings.ToLower(u.Hostname()), BlobHost)) ||
-			(u.Scheme == "http" && strings.HasPrefix(u.Host, "127.0.0.1:"))) {
+	u, ok := c.fileLink(raw)
+	if !ok {
 		return Saved{}, &APIError{Status: 502, Msg: "проект прислал чужую ссылку на файл"}
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)

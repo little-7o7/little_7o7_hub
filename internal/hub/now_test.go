@@ -245,6 +245,24 @@ func TestBlobFile(t *testing.T) {
 			t.Fatal("адрес принят", bad, err)
 		}
 	}
+	// Сайт проекта на домене хаба (Sarpo на своём сервере с 2026-11-22): sarpo.hub.example при хабе hub.example.
+	for _, good := range []string{"https://sarpo.hub.example/f/products/a.jpg?e=1&s=x", "https://SAVO.Hub.Example/f/a.jpg"} {
+		if _, ok := c.fileLink(good); !ok {
+			t.Fatal("сайт проекта не принят", good)
+		}
+	}
+	for _, bad := range []string{
+		"https://hub.example/a.jpg",            // сам хаб — не хранилище
+		"https://xhub.example/a.jpg",           // похоже, но чужое
+		"https://sarpo.hub.example.evil/a.jpg", // чужой домен
+		"https://sarpo.hub.example:8443/a.jpg", // чужой порт
+		"http://sarpo.hub.example/a.jpg",       // не https
+		"https://u:p@sarpo.hub.example/a.jpg",
+	} {
+		if _, err := c.BlobFile(ctx, bad, &buf, 1<<20); !IsAPI(err) {
+			t.Fatal("адрес принят", bad, err)
+		}
+	}
 	for _, p := range []string{"/jump", "/gone"} {
 		if _, err := c.BlobFile(ctx, srv.URL+p, &buf, 1<<20); !IsAPI(err) {
 			t.Fatal(p, err)
