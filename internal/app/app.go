@@ -93,6 +93,8 @@ type App struct {
 	// Окно «Файлы»: пароль копий (15 минут, только в памяти).
 	keys   *fileseal.Keys
 	keysAt time.Time
+	// upgraded — этим паролем старые файлы уже переведены на L7-F-2 (upgrade.go).
+	upgraded *fileseal.Keys
 	// «Сохранить сейчас на всех» из хаба: последняя виденная просьба (как updSeen).
 	syncSeen   string
 	syncSeenOK bool
@@ -419,7 +421,11 @@ func (a *App) syncFiles(ctx context.Context, only string, force bool) error {
 		if err := a.Cfg.Update(func(x *config.Config) { x.Lock = lock }); err != nil {
 			return err
 		}
-		a.Logf(false, "Файлы проектов теперь под паролем копий: открыть их можно в окне Little Hub → «Файлы»")
+		if lock != nil && cfg.Lock != nil && string(lock.Pub) == string(cfg.Lock.Pub) {
+			a.Logf(false, "Новые файлы проектов — под новым шифрованием (квантово-устойчивым). Старые переведутся, когда откроете окно «Файлы» паролем копий")
+		} else {
+			a.Logf(false, "Файлы проектов теперь под паролем копий: открыть их можно в окне Little Hub → «Файлы»")
+		}
 	}
 	disk := &files.Disk{Root: root, Today: today, Lock: lock}
 	state := &config.Files{At: now.UTC().Format(time.RFC3339), Disk: active, Projects: map[string]config.ProjectFiles{}}
@@ -925,6 +931,7 @@ func (a *App) Run(ctx context.Context) {
 			}
 		case <-filesT.C:
 			a.CleanOpen(false)
+			go a.upgradeOld()
 			a.mu.Lock()
 			due := FilesDue(a.filesTry, a.now())
 			a.mu.Unlock()

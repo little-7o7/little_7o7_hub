@@ -10,6 +10,15 @@
 // HKDF-SHA256(k, —, "L7-F-1 x25519"). У каждого файла свой ключ: X25519(свой, открытый) → HKDF-SHA256(…, свой
 // открытый ‖ открытый, "L7-F-1 file"). Номер куска и «последний» — в nonce: обрезанный или переставленный файл не
 // откроется; заголовок проверяется вместе с каждым куском.
+//
+// L7-F-2 (владелец 2026-12-17: «sdelay vse v novom shifrovanii») — к X25519 добавлен ML-KEM-1024 (NIST FIPS 203):
+// украденный сегодня файл не откроет и будущий квантовый компьютер, пока не сломаны оба.
+//
+//	«L7-F-2\n» | соль 16 | повторы 4 | открытый ключ 32 | ключ файла X25519 32 | шифротекст ML-KEM-1024 1568 | куски
+//
+// Закрытый ML-KEM — из зерна HKDF-SHA256(k, —, "L7-F-2 mlkem1024", 64); ключ файла = HKDF-SHA256(X25519 ‖ ML-KEM,
+// свой открытый ‖ открытый ‖ шифротекст, "L7-F-2 file"). Хаб присылает открытый ML-KEM в Lock.KEM; нет его (прежний
+// хаб) — пишем L7-F-1. Читаем оба.
 package fileseal
 
 import (
@@ -19,6 +28,7 @@ import (
 	"crypto/cipher"
 	"crypto/ecdh"
 	"crypto/hkdf"
+	"crypto/mlkem"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -27,6 +37,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 )
 
@@ -35,13 +47,17 @@ const (
 	Ext     = ".l7"
 	Chunk   = 64 << 10
 	tagSize = 16
-	// HeadLen — заголовок файла.
-	HeadLen = len(magic) + 16 + 4 + 32 + 32
-	minIter = 1000
-	maxIter = 10_000_000
+	// HeadLen — заголовок файла L7-F-1 (у L7-F-2 к нему добавлен шифротекст ML-KEM).
+	HeadLen  = len(magic) + 16 + 4 + 32 + 32
+	headLen2 = HeadLen + mlkem.CiphertextSize1024
+	minIter  = 1000
+	maxIter  = 10_000_000
 )
 
-const magic = "L7-F-1\n"
+const (
+	magic  = "L7-F-1\n"
+	magic2 = "L7-F-2\n"
+)
 
 var (
 	ErrNotSealed = errors.New("это не файл Little Hub под паролем")
@@ -54,6 +70,8 @@ type Lock struct {
 	Pub  []byte `json:"pub"`
 	Salt []byte `json:"salt"`
 	Iter uint32 `json:"iterations"`
+	// KEM — открытый ML-KEM-1024 (1568 байт); пусто — прежний хаб, файлы L7-F-1.
+	KEM []byte `json:"mlkem,omitempty"`
 }
 
 // Valid — ключ похож на настоящий.
@@ -64,19 +82,39 @@ func (l Lock) Valid() error {
 	if _, err := ecdh.X25519().NewPublicKey(l.Pub); err != nil {
 		return errors.New("неверный ключ шифрования файлов")
 	}
+	if len(l.KEM) > 0 {
+		if _, err := mlkem.NewEncapsulationKey1024(l.KEM); err != nil {
+			return errors.New("неверный ключ шифрования файлов")
+		}
+	}
 	return nil
 }
 
-// Tag — короткая метка ключа (сменили пароль копий — другая метка).
+// Tag — короткая метка ключа (сменили пароль копий или пришёл ML-KEM — другая метка: ключ запоминаем заново).
 func (l Lock) Tag() string {
 	if len(l.Pub) < 6 {
 		return ""
 	}
+	if len(l.KEM) > 0 {
+		return hex.EncodeToString(l.Pub[:6]) + "-2"
+	}
 	return hex.EncodeToString(l.Pub[:6])
 }
 
-// Private — закрытый ключ из пароля (окно «Файлы»): пароль, соль и повторы из заголовка файла.
-func Private(password string, salt []byte, iter uint32) (*ecdh.PrivateKey, error) {
+func (l Lock) headLen() int {
+	if len(l.KEM) > 0 {
+		return headLen2
+	}
+	return HeadLen
+}
+
+// pair — закрытые ключи X25519 и ML-KEM-1024 из одного пароля.
+type pair struct {
+	x *ecdh.PrivateKey
+	m *mlkem.DecapsulationKey1024
+}
+
+func pairOf(password string, salt []byte, iter uint32) (*pair, error) {
 	if len(salt) != 16 || iter < minIter || iter > maxIter {
 		return nil, ErrNotSealed
 	}
@@ -88,20 +126,48 @@ func Private(password string, salt []byte, iter uint32) (*ecdh.PrivateKey, error
 	if err != nil {
 		return nil, err
 	}
-	return ecdh.X25519().NewPrivateKey(sk)
+	x, err := ecdh.X25519().NewPrivateKey(sk)
+	if err != nil {
+		return nil, err
+	}
+	seed, err := hkdf.Key(sha256.New, k, nil, "L7-F-2 mlkem1024", mlkem.SeedSize)
+	if err != nil {
+		return nil, err
+	}
+	m, err := mlkem.NewDecapsulationKey1024(seed)
+	if err != nil {
+		return nil, err
+	}
+	return &pair{x: x, m: m}, nil
+}
+
+// Private — закрытый ключ из пароля (окно «Файлы»): пароль, соль и повторы из заголовка файла.
+func Private(password string, salt []byte, iter uint32) (*ecdh.PrivateKey, error) {
+	p, err := pairOf(password, salt, iter)
+	if err != nil {
+		return nil, err
+	}
+	return p.x, nil
 }
 
 // LockOf — открытый ключ из пароля (проверки и образцы; в работе его присылает хаб).
 func LockOf(password string, salt []byte, iter uint32) (Lock, error) {
-	p, err := Private(password, salt, iter)
+	p, err := pairOf(password, salt, iter)
 	if err != nil {
 		return Lock{}, err
 	}
-	return Lock{Pub: p.PublicKey().Bytes(), Salt: append([]byte(nil), salt...), Iter: iter}, nil
+	return Lock{Pub: p.x.PublicKey().Bytes(), Salt: append([]byte(nil), salt...), Iter: iter, KEM: p.m.EncapsulationKey().Bytes()}, nil
 }
 
-func fileKey(shared, eph, pub []byte) (cipher.AEAD, error) {
-	k, err := hkdf.Key(sha256.New, shared, append(append([]byte(nil), eph...), pub...), "L7-F-1 file", 32)
+// fileKey — ключ файла: L7-F-1 — только X25519; есть ct (шифротекст ML-KEM) — L7-F-2, оба секрета.
+func fileKey(shared, eph, pub, ct, kemShared []byte) (cipher.AEAD, error) {
+	salt := append(append([]byte(nil), eph...), pub...)
+	ikm, info := shared, "L7-F-1 file"
+	if ct != nil {
+		salt = append(salt, ct...)
+		ikm, info = append(append([]byte(nil), shared...), kemShared...), "L7-F-2 file"
+	}
+	k, err := hkdf.Key(sha256.New, ikm, salt, info, 32)
 	if err != nil {
 		return nil, err
 	}
@@ -121,10 +187,10 @@ func nonce(n uint32, last bool) []byte {
 	return b
 }
 
-// Size — сколько займёт файл из n байт.
-func Size(n int64) int64 {
+// Size — сколько займёт файл из n байт при этом ключе.
+func (l Lock) Size(n int64) int64 {
 	chunks := max((n+Chunk-1)/Chunk, 1)
-	return int64(HeadLen) + n + chunks*tagSize
+	return int64(l.headLen()) + n + chunks*tagSize
 }
 
 type writer struct {
@@ -151,16 +217,27 @@ func NewWriter(w io.Writer, l Lock) (io.WriteCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	aead, err := fileKey(shared, eph.PublicKey().Bytes(), l.Pub)
-	if err != nil {
-		return nil, err
+	mark := magic
+	var ct, kemShared []byte
+	if len(l.KEM) > 0 {
+		ek, err := mlkem.NewEncapsulationKey1024(l.KEM)
+		if err != nil {
+			return nil, err
+		}
+		mark = magic2
+		kemShared, ct = ek.Encapsulate()
 	}
-	head := make([]byte, 0, HeadLen)
-	head = append(head, magic...)
+	head := make([]byte, 0, l.headLen())
+	head = append(head, mark...)
 	head = append(head, l.Salt...)
 	head = binary.BigEndian.AppendUint32(head, l.Iter)
 	head = append(head, l.Pub...)
 	head = append(head, eph.PublicKey().Bytes()...)
+	head = append(head, ct...)
+	aead, err := fileKey(shared, eph.PublicKey().Bytes(), l.Pub, ct, kemShared)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := w.Write(head); err != nil {
 		return nil, err
 	}
@@ -213,7 +290,7 @@ func (s *writer) Close() error {
 // Bytes — зашифровать data целиком.
 func Bytes(data []byte, l Lock) ([]byte, error) {
 	var b bytes.Buffer
-	b.Grow(int(Size(int64(len(data)))))
+	b.Grow(int(l.Size(int64(len(data)))))
 	w, err := NewWriter(&b, l)
 	if err != nil {
 		return nil, err
@@ -229,45 +306,69 @@ func Bytes(data []byte, l Lock) ([]byte, error) {
 
 // Head — что в заголовке: соль, повторы и открытый ключ (каким паролем закрыт файл).
 func Head(b []byte) (Lock, error) {
-	if len(b) < HeadLen || string(b[:len(magic)]) != magic {
-		return Lock{}, ErrNotSealed
+	l, _, err := parse(b)
+	return l, err
+}
+
+// parse — заголовок из первых HeadLen байт и его полная длина (у L7-F-2 дальше идёт шифротекст ML-KEM).
+func parse(b []byte) (Lock, int, error) {
+	if len(b) < HeadLen {
+		return Lock{}, 0, ErrNotSealed
+	}
+	n := HeadLen
+	switch string(b[:len(magic)]) {
+	case magic:
+	case magic2:
+		n = headLen2
+	default:
+		return Lock{}, 0, ErrNotSealed
 	}
 	i := len(magic)
 	l := Lock{Salt: append([]byte(nil), b[i:i+16]...), Iter: binary.BigEndian.Uint32(b[i+16:]), Pub: append([]byte(nil), b[i+20:i+52]...)}
 	if l.Iter < minIter || l.Iter > maxIter {
-		return Lock{}, ErrNotSealed
+		return Lock{}, 0, ErrNotSealed
 	}
-	return l, nil
+	return l, n, nil
 }
 
-// IsSealed — начинается ли файл с метки L7-F-1.
-func IsSealed(head []byte) bool { return bytes.HasPrefix(head, []byte(magic)) }
+// IsSealed — начинается ли файл с метки L7-F-1 или L7-F-2.
+func IsSealed(head []byte) bool {
+	return bytes.HasPrefix(head, []byte(magic)) || bytes.HasPrefix(head, []byte(magic2))
+}
 
 // Keys — закрытые ключи из одного пароля для разных солей (файлы под прежним паролем копий открываются прежним
 // паролем). PBKDF2 — доли секунды на каждую соль, поэтому помним.
 type Keys struct {
 	Password string
 	mu       sync.Mutex
-	m        map[string]*ecdh.PrivateKey
+	m        map[string]*pair
 }
 
 // For — закрытый ключ для файла с этим заголовком; пароль не тот — ErrPassword.
 func (k *Keys) For(l Lock) (*ecdh.PrivateKey, error) {
+	p, err := k.pair(l)
+	if err != nil {
+		return nil, err
+	}
+	return p.x, nil
+}
+
+func (k *Keys) pair(l Lock) (*pair, error) {
 	id := hex.EncodeToString(l.Salt) + fmt.Sprint(l.Iter) + hex.EncodeToString(l.Pub)
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if p, ok := k.m[id]; ok {
 		return p, nil
 	}
-	p, err := Private(k.Password, l.Salt, l.Iter)
+	p, err := pairOf(k.Password, l.Salt, l.Iter)
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(p.PublicKey().Bytes(), l.Pub) {
+	if !bytes.Equal(p.x.PublicKey().Bytes(), l.Pub) {
 		return nil, ErrPassword
 	}
 	if k.m == nil {
-		k.m = map[string]*ecdh.PrivateKey{}
+		k.m = map[string]*pair{}
 	}
 	k.m[id] = p
 	return p, nil
@@ -291,23 +392,37 @@ func NewReader(r io.Reader, keys *Keys) (io.Reader, error) {
 	if _, err := io.ReadFull(br, head); err != nil {
 		return nil, ErrNotSealed
 	}
-	l, err := Head(head)
+	l, n, err := parse(head)
 	if err != nil {
 		return nil, err
 	}
-	priv, err := keys.For(l)
+	if n > HeadLen {
+		head = append(head, make([]byte, n-HeadLen)...)
+		if _, err := io.ReadFull(br, head[HeadLen:]); err != nil {
+			return nil, ErrDamaged
+		}
+	}
+	p, err := keys.pair(l)
 	if err != nil {
 		return nil, err
 	}
-	eph, err := ecdh.X25519().NewPublicKey(head[HeadLen-32:])
+	eph, err := ecdh.X25519().NewPublicKey(head[HeadLen-32 : HeadLen])
 	if err != nil {
 		return nil, ErrDamaged
 	}
-	shared, err := priv.ECDH(eph)
+	shared, err := p.x.ECDH(eph)
 	if err != nil {
 		return nil, ErrDamaged
 	}
-	aead, err := fileKey(shared, eph.Bytes(), l.Pub)
+	var ct, kemShared []byte
+	if n > HeadLen {
+		ct = head[HeadLen:]
+		// Чужой шифротекст ML-KEM не даёт ошибки (неявный отказ): ключ выйдет другим, и не откроется первый кусок.
+		if kemShared, err = p.m.Decapsulate(ct); err != nil {
+			return nil, ErrDamaged
+		}
+	}
+	aead, err := fileKey(shared, eph.Bytes(), l.Pub, ct, kemShared)
 	if err != nil {
 		return nil, err
 	}
@@ -361,4 +476,65 @@ func Open(b []byte, keys *Keys) ([]byte, error) {
 		return nil, err
 	}
 	return io.ReadAll(r)
+}
+
+// Upgrade — файл L7-F-1 под паролем ключа l переписать в L7-F-2 (рядом во временный файл, потом подменить; время
+// записи прежнее). Нужен пароль (keys): без него старый файл не прочитать. false — переписывать нечего: уже L7-F-2,
+// другой пароль копий или у ключа нет ML-KEM.
+func Upgrade(path string, keys *Keys, l Lock) (bool, error) {
+	if len(l.KEM) == 0 {
+		return false, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	head := make([]byte, HeadLen)
+	if _, err := io.ReadFull(f, head); err != nil || string(head[:len(magic)]) != magic {
+		return false, nil
+	}
+	if old, _, err := parse(head); err != nil || !bytes.Equal(old.Pub, l.Pub) {
+		return false, nil
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return false, err
+	}
+	r, err := NewReader(f, keys)
+	if err != nil {
+		return false, err
+	}
+	// «~lh-» — служебный файл: окно «Файлы» его не показывает.
+	tmp, err := os.CreateTemp(filepath.Dir(path), "~lh-up-*")
+	if err != nil {
+		return false, err
+	}
+	done := false
+	defer func() {
+		if !done {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	w, err := NewWriter(tmp, l)
+	if err != nil {
+		return false, err
+	}
+	if _, err := io.Copy(w, r); err != nil {
+		return false, err
+	}
+	if err := errors.Join(w.Close(), tmp.Sync(), tmp.Close()); err != nil {
+		return false, err
+	}
+	_ = f.Close() // Windows не подменит открытый файл
+	_ = os.Chtimes(tmp.Name(), st.ModTime(), st.ModTime())
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return false, err
+	}
+	done = true
+	return true, nil
 }

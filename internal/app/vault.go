@@ -260,7 +260,7 @@ func isRegular(p string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
-// openSealed — файл L7-F-1 расшифровать в out (кусками: фото и большие Excel в памяти целиком не держим).
+// openSealed — файл L7-F-1 или L7-F-2 расшифровать в out (кусками: фото и большие Excel в памяти целиком не держим).
 func openSealed(src, out string, keys *fileseal.Keys) error {
 	in, err := os.Open(src)
 	if err != nil {
